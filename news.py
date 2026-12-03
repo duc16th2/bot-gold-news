@@ -5,7 +5,7 @@ Nguồn:
   - RSS: Google News (2 truy vấn), FXStreet, Investing.com (commodities)
   - Lịch kinh tế: Faireconomy (feed của ForexFactory) - tin USD mức High
 Phân tích:
-  - Có ANTHROPIC_API_KEY  -> Claude tóm tắt + gắn nhãn tác động từng tin
+  - Tự chọn theo API key: Claude -> OpenAI -> Grok
   - Không có key          -> gắn nhãn theo từ khóa (thô, chỉ để tham khảo)
 """
 import html
@@ -136,10 +136,25 @@ def fetch_calendar(hours_ahead: int = 24):
 
 
 # ------------------------------- LLM -------------------------------
-def _llm_analyze(items, events, context: str):
-    key = os.getenv("ANTHROPIC_API_KEY")
-    if not key or not items:
+def _ai_provider():
+    """Chọn nhà cung cấp đầu tiên có key theo thứ tự ưu tiên cố định."""
+    for provider, key_name in (("claude", "ANTHROPIC_API_KEY"),
+                               ("openai", "OPENAI_API_KEY"),
+                               ("grok", "XAI_API_KEY")):
+        if os.getenv(key_name, "").strip():
+            return provider
+    return "none"
+
+
+def _llm_analyze(items, events, context: str, provider=None):
+    provider = provider or _ai_provider()
+    if provider == "none" or not items:
         return None
+    key_name = {"openai": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY",
+                "grok": "XAI_API_KEY"}[provider]
+    key = os.getenv(key_name, "").strip()
+    if not key:
+        raise ValueError(f"Thiếu {key_name} cho {provider}")
     heads = "\n".join(f"[{i}] {it['title']} ({it['source']}): {it['desc'][:200]}"
                       for i, it in enumerate(items))
     evs = "\n".join(f"- {e['time']:%H:%M} VN: {e['title']} (dự báo {e['forecast']}, trước {e['previous']})"
@@ -160,11 +175,32 @@ Trả về DUY NHẤT một JSON hợp lệ (không markdown), đúng dạng:
   "items": [{{"i": 0, "impact": "bullish|bearish|neutral", "why": "tối đa 15 từ tiếng Việt, vì sao tác động tới giá vàng"}}],
   "news_bias": số nguyên từ -2 (rất tiêu cực cho vàng) đến 2 (rất tích cực cho vàng)}}
 Chỉ nhận định dựa trên tin được cung cấp, không bịa số liệu."""
+    if provider in ("openai", "grok"):
+        endpoint, model_env, default_model = {
+            "openai": ("https://api.openai.com/v1/chat/completions", "OPENAI_MODEL", "gpt-6.2-astra"),
+            "grok": ("https://api.x.ai/v1/chat/completions", "XAI_MODEL", "grok-4.7"),
+        }[provider]
+        r = requests.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={"model": os.getenv(model_env) or default_model,
+                  # OpenAI tính cả reasoning; xAI chỉ giới hạn output hiển thị.
+                  "max_completion_tokens": 16384,
+                  "response_format": {"type": "json_object"},
+                  "messages": [{"role": "user", "content": prompt}]},
+            timeout=180,
+        )
+        r.raise_for_status()
+        choice = r.json()["choices"][0]
+        if choice.get("finish_reason") != "stop":
+            raise ValueError(f"{provider} không trả về kết quả hoàn chỉnh")
+        return json.loads(choice["message"]["content"])
+
     r = requests.post(
         "https://api.anthropic.com/v1/messages",
         headers={"x-api-key": key, "anthropic-version": "2023-06-01",
                  "content-type": "application/json"},
-        json={"model": os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+        json={"model": os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-5-5",
               "max_tokens": 1500,
               "messages": [{"role": "user", "content": prompt}]},
         timeout=90,
@@ -194,20 +230,27 @@ def gather(context: str = "") -> dict:
         it["impact"], it["why"] = _heuristic_impact(f"{it['title']} {it['desc']}"), ""
 
     try:
-        data = _llm_analyze(items, events, context)
+        provider = _ai_provider()
+        data = _llm_analyze(items, events, context, provider)
         if data:
+            # Kiểm tra toàn bộ kết quả trước khi thay đổi nhãn từ khóa.
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                raise ValueError("Kết quả AI không đúng cấu trúc")
+            summary = str(data.get("summary", "")).strip() or None
+            bias = int(max(-2, min(2, int(data.get("news_bias", 0)))))
+            updates = []
             for row in data.get("items", []):
                 i = int(row["i"])
                 if 0 <= i < len(items) and row.get("impact") in ("bullish", "bearish", "neutral"):
-                    items[i]["impact"] = row["impact"]
-                    items[i]["why"] = str(row.get("why", ""))[:120]
-            summary = str(data.get("summary", "")).strip() or None
-            bias = int(max(-2, min(2, int(data.get("news_bias", 0)))))
-            method = "claude"
+                    updates.append((i, row["impact"], str(row.get("why", ""))[:120]))
+            for i, impact, why in updates:
+                items[i]["impact"], items[i]["why"] = impact, why
+            method = provider
     except Exception as e:
         print(f"[warn] LLM lỗi, dùng nhãn từ khóa: {e}", file=sys.stderr)
 
     if method == "keyword":
+        summary = None
         net = sum(1 if i["impact"] == "bullish" else -1 if i["impact"] == "bearish" else 0
                   for i in items)
         bias = max(-2, min(2, net // 2))
